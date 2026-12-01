@@ -1,4 +1,4 @@
-import { CheckCircle2, Clock, Loader2, Plus, Scissors, Sparkles, Trash2, XCircle } from 'lucide-react'
+import { CheckCircle2, Clock, Loader2, Plus, Scissors, SlidersHorizontal, Sparkles, Trash2, XCircle } from 'lucide-react'
 import { clearFinished, deleteJob } from '../lib/api'
 import type { Job } from '../lib/api'
 
@@ -13,12 +13,16 @@ function timeAgo(ts: number) {
 export function HistorySidebar({
   jobs,
   activeId,
+  view,
+  onView,
   onSelect,
   onNew,
   onChanged,
 }: {
   jobs: Job[]
   activeId: string | null
+  view: 'create' | 'editor'
+  onView: (v: 'create' | 'editor') => void
   onSelect: (id: string) => void
   onNew: () => void
   onChanged: () => void
@@ -51,6 +55,27 @@ export function HistorySidebar({
       >
         <Plus size={16} strokeWidth={2.4} /> Klip baru
       </button>
+
+      <div className="flex flex-col gap-0.5" role="tablist" aria-label="Menu">
+        {(
+          [
+            ['create', 'Buat klip', Scissors],
+            ['editor', 'Editor', SlidersHorizontal],
+          ] as const
+        ).map(([k, label, Icon]) => (
+          <button
+            key={k}
+            role="tab"
+            aria-selected={view === k}
+            onClick={() => onView(k)}
+            className={`flex h-10 items-center gap-2.5 rounded-[10px] px-3 text-sm font-medium transition-colors ${
+              view === k ? 'bg-raised text-fg' : 'text-muted hover:bg-raised/60 hover:text-fg'
+            }`}
+          >
+            <Icon size={16} /> {label}
+          </button>
+        ))}
+      </div>
 
       <div className="flex min-h-0 flex-1 flex-col gap-2">
         <span className="eyebrow px-3">Riwayat</span>

@@ -1,6 +1,7 @@
 import { Link2, Loader2, Sparkles, Upload, X } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ClipGallery } from './components/ClipGallery'
+import { EditorTab } from './components/EditorTab'
 import { Header } from './components/Header'
 import { HistorySidebar } from './components/HistorySidebar'
 import { PositionPicker } from './components/PositionPicker'
@@ -9,6 +10,7 @@ import {
   createJob,
   getSubtitlePresets,
   listJobs,
+  type ClipResult,
   type HookParams,
   type Job,
   type SubtitlePosition,
@@ -62,7 +64,14 @@ export default function App() {
   const [dark, toggleDark] = useDarkMode()
   const [jobs, setJobs] = useState<Job[]>([])
   const [activeId, setActiveId] = useState<string | null>(null)
-  const { job } = useJob(activeId)
+  const { job: polledJob } = useJob(activeId)
+  const [view, setView] = useState<'create' | 'editor'>('create')
+  const [editIndex, setEditIndex] = useState(1)
+  // Klip yang sudah diedit menimpa data polling (URL baru + ?v= agar video dimuat ulang).
+  const [edited, setEdited] = useState<Record<string, ClipResult>>({})
+  const job = polledJob
+    ? { ...polledJob, clips: polledJob.clips.map((c) => edited[`${polledJob.job_id}:${c.index}`] ?? c) }
+    : null
 
   const [source, setSource] = useState('')
   const [file, setFile] = useState<File | null>(null)
@@ -156,15 +165,35 @@ export default function App() {
       <HistorySidebar
         jobs={jobs}
         activeId={activeId}
-        onSelect={setActiveId}
-        onNew={() => setActiveId(null)}
+        view={view}
+        onView={setView}
+        onSelect={(id) => {
+          setActiveId(id)
+          setEditIndex(1)
+        }}
+        onNew={() => {
+          setActiveId(null)
+          setView('create')
+        }}
         onChanged={refreshJobs}
       />
 
       <main className="flex min-w-0 flex-1 flex-col gap-10 overflow-y-auto px-4 pt-8 pb-16 md:px-12">
         <Header dark={dark} toggleDark={toggleDark} />
 
-        {activeId ? (
+        {view === 'editor' ? (
+          <EditorTab
+            job={job}
+            doneJobs={jobs.filter((j) => j.state === 'done')}
+            index={editIndex}
+            onSelectJob={(id) => {
+              setActiveId(id)
+              setEditIndex(1)
+            }}
+            onSelectIndex={setEditIndex}
+            onSaved={(jobId, c) => setEdited((m) => ({ ...m, [`${jobId}:${c.index}`]: c }))}
+          />
+        ) : activeId ? (
           <>
             {job ? (
               <ProgressPanel job={job} />
@@ -173,7 +202,15 @@ export default function App() {
                 <Loader2 size={16} className="animate-spin" /> Memuat…
               </div>
             )}
-            {job && <ClipGallery jobId={job.job_id} clips={job.clips} />}
+            {job && (
+              <ClipGallery
+                clips={job.clips}
+                onEdit={(i) => {
+                  setEditIndex(i)
+                  setView('editor')
+                }}
+              />
+            )}
           </>
         ) : (
           <form

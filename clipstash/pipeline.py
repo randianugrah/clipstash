@@ -43,7 +43,7 @@ def _clamp_hook(peak: float, hook_dur: float, clip_start: float, clip_end: float
 
 def render_one(source: Path, c: dict, words: list[dict] | None, work: Path, i: int,
                out_path: Path, subtitle_style: dict | None, hook: dict | None,
-               watermark: dict | None) -> None:
+               watermark: dict | None, cancel_event: threading.Event | None = None) -> None:
     """Render satu klip (opsional hook + caption + watermark). `words=None` -> tanpa caption.
     Dipakai run_job dan editor (render ulang dengan style/musik baru)."""
     dur = c["end"] - c["start"]
@@ -65,9 +65,9 @@ def render_one(source: Path, c: dict, words: list[dict] | None, work: Path, i: i
             hook_ass = work / f"hook_{i:02d}.ass"
             subtitle.build_ass(hook_words, hook_end - hook_start, hook_ass, subtitle_style)
         render.render_clip_hook(source, c["start"], c["end"], hook_start, hook_end,
-                                 hook_ass, ass_path, out_path, watermark)
+                                 hook_ass, ass_path, out_path, watermark, cancel_event)
     else:
-        render.render_clip(source, c["start"], c["end"], ass_path, out_path, watermark)
+        render.render_clip(source, c["start"], c["end"], ass_path, out_path, watermark, cancel_event)
 
 
 def run_job(src: str, count: int = 5, keep_source: bool = False,
@@ -124,7 +124,7 @@ def run_job(src: str, count: int = 5, keep_source: bool = False,
                 subtitle.build_srt(words, dur, out_dir / srt_file)
                 text = subtitle.plain_text(words)
             fname = f"klip_{i:02d}.mp4"
-            render_one(info["path"], c, words, work, i, out_dir / fname, subtitle_style, hook, watermark)
+            render_one(info["path"], c, words, work, i, out_dir / fname, subtitle_style, hook, watermark, cancel_event)
             results.append({
                 "file": fname, "start": c["start"], "end": c["end"], "score": c["score"],
                 "text": text, "srt_file": srt_file, "peak": c.get("peak"),
@@ -137,7 +137,7 @@ def run_job(src: str, count: int = 5, keep_source: bool = False,
         on_event("done", f"Selesai. {len(results)} klip.", {"out_dir": str(out_dir), "progress": 100})
         return {"out_dir": str(out_dir), "clips": results, "work_dir": str(work),
                 "source": str(info["path"])}
-    except (JobCancelled, KeyboardInterrupt):
+    except (JobCancelled, KeyboardInterrupt, render.RenderCancelled):
         shutil.rmtree(work, ignore_errors=True)
         raise JobCancelled("Dibatalkan pengguna")
     except Exception:

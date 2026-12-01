@@ -8,7 +8,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import pipeline, render
+from . import pipeline, render, subtitle
 from .config import OUTPUT_ROOT
 from .pipeline import JobCancelled, run_job
 
@@ -17,6 +17,7 @@ _cancel_events: dict[str, threading.Event] = {}
 # Konteks untuk edit ulang klip (jalur sumber, kata per klip, hook, watermark) — tidak diekspos ke API.
 _ctx: dict[str, dict] = {}
 _edit_locks: dict[str, threading.Lock] = {}
+_preview_locks: dict[str, threading.Lock] = {}
 _lock = threading.Lock()
 
 
@@ -56,7 +57,7 @@ def _worker(job_id: str, source: str, count: int, watermark: dict | None,
                 _ctx[job_id] = {
                     "work_dir": Path(result["work_dir"]), "source": Path(result["source"]),
                     "out_dir": Path(result["out_dir"]), "hook": hook, "watermark": watermark,
-                    "clips": result["clips"],
+                    "subtitle_style": subtitle_style, "clips": result["clips"], "edits": {},
                 }
             else:
                 shutil.rmtree(result["work_dir"], ignore_errors=True)
@@ -116,40 +117,161 @@ def cancel(job_id: str) -> bool:
         return True
 
 
-def edit_clip(job_id: str, index: int, subtitle_style: dict | None, captions: bool,
-              music_path: Path | None, music_volume: float, voice_volume: float) -> dict:
-    """Render ulang satu klip dari sumber tersimpan dengan style subtitle / musik baru.
-    Mengembalikan klip terbaru, atau {"error": ...}. Blocking (jalankan di threadpool)."""
+def _clamp(v: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, v))
+
+
+def _find_clip(job_id: str, index: int):
+    """(ctx, clip) untuk job selesai yang sumbernya masih ada, atau (None, pesan_error)."""
     with _lock:
         job = _jobs.get(job_id)
         ctx = _ctx.get(job_id)
-        lock = _edit_locks.setdefault(job_id, threading.Lock())
     if job is None or ctx is None or job["state"] != "done":
-        return {"error": "Job belum selesai atau sumbernya sudah dihapus."}
+        return None, "Job belum selesai atau sumbernya sudah dihapus."
     if not 1 <= index <= len(ctx["clips"]):
-        return {"error": "Klip tidak ditemukan."}
-    c = ctx["clips"][index - 1]
+        return None, "Klip tidak ditemukan."
+    return ctx, ctx["clips"][index - 1]
+
+
+def _music_file(ctx: dict, index: int) -> Path | None:
+    found = sorted(ctx["work_dir"].glob(f"music_{index:02d}.*"))
+    return found[0] if found else None
+
+
+def _default_edit(ctx: dict, c: dict) -> dict:
+    h = ctx.get("hook") or {}
+    return {
+        "captions": c.get("words_file") is not None,
+        "subtitle_style": {**subtitle.DEFAULT_STYLE, **(ctx.get("subtitle_style") or {})},
+        "trim_start": 0.0, "trim_end": 0.0,
+        "hook_enabled": bool(h.get("enabled")), "hook_duration": float(h.get("duration", 5.0)),
+        "music_name": None, "music_volume": 0.25, "voice_volume": 1.0,
+        "music_fade": 0.0, "music_offset": 0.0,
+    }
+
+
+def _load_words(ctx: dict, c: dict) -> list[dict] | None:
+    if not c.get("words_file"):
+        return None
+    return json.loads((ctx["work_dir"] / c["words_file"]).read_text(encoding="utf-8"))
+
+
+def edit_state(job_id: str, index: int) -> dict:
+    """Pengaturan edit terakhir klip + baris caption asli (untuk pratinjau di editor)."""
+    ctx, c = _find_clip(job_id, index)
+    if ctx is None:
+        return {"error": c}
+    state = {**_default_edit(ctx, c), **ctx["edits"].get(index, {})}
+    words = _load_words(ctx, c)
+    orig_dur = c["end"] - c["start"]
+    return {
+        "state": state, "editable": words is not None, "orig_duration": orig_dur,
+        "lines": subtitle.group_lines(words, orig_dur) if words else [],
+        "has_music": _music_file(ctx, index) is not None,
+    }
+
+
+def preview_path(job_id: str, index: int) -> Path | None:
+    """Video pratinjau polos (tanpa caption/musik) dari bagian klip asli; dibuat sekali lalu di-cache."""
+    ctx, c = _find_clip(job_id, index)
+    if ctx is None:
+        return None
+    path = ctx["work_dir"] / f"preview_{index:02d}.mp4"
+    with _lock:
+        lock = _preview_locks.setdefault(job_id, threading.Lock())
+    with lock:
+        if not path.exists():
+            render.render_preview(ctx["source"], c["start"], c["end"], path)
+    return path
+
+
+def music_path(job_id: str, index: int) -> Path | None:
+    ctx, _ = _find_clip(job_id, index)
+    return _music_file(ctx, index) if ctx else None
+
+
+def edit_clip(job_id: str, index: int, p: dict, music_upload: Path | None = None,
+              music_name: str | None = None) -> dict:
+    """Render ulang satu klip dari sumber tersimpan: style/posisi subtitle, potong awal/akhir,
+    hook, dan musik. `p` berisi pengaturan (lihat _default_edit) + remove_music.
+    Mengembalikan klip terbaru, atau {"error": ...}. Blocking (jalankan di threadpool)."""
+    ctx, c = _find_clip(job_id, index)
+    if ctx is None:
+        return {"error": c}
+    with _lock:
+        lock = _edit_locks.setdefault(job_id, threading.Lock())
     if not lock.acquire(blocking=False):
         return {"error": "Klip ini sedang dirender, tunggu sebentar."}
     try:
         work, out_dir = ctx["work_dir"], ctx["out_dir"]
+        orig_dur = c["end"] - c["start"]
+        if orig_dur < 1.5:
+            return {"error": "Klip terlalu pendek untuk diedit."}
+        ts = _clamp(float(p.get("trim_start", 0)), 0.0, orig_dur - 1.0)
+        te = _clamp(float(p.get("trim_end", 0)), 0.0, orig_dur - ts - 1.0)
+        start, end = c["start"] + ts, c["end"] - te
+        dur = end - start
+
+        all_words = _load_words(ctx, c)
         words = None
-        if captions and c.get("words_file"):
-            words = json.loads((work / c["words_file"]).read_text(encoding="utf-8"))
+        if all_words is not None:
+            words = [{"word": w["word"], "start": w["start"] - ts, "end": w["end"] - ts}
+                     for w in all_words if w["end"] > ts and w["start"] < ts + dur]
+        captions = bool(p.get("captions", True)) and words is not None
+
+        peak = c.get("peak")
+        eff = {**c, "start": start, "end": end,
+               "peak": _clamp(peak if peak is not None else (start + end) / 2, start, end)}
+        hook = {"enabled": bool(p.get("hook_enabled")),
+                "duration": _clamp(float(p.get("hook_duration", 5.0)), 1.0, max(1.0, dur))}
+
+        # Musik disimpan per klip di folder kerja supaya edit berikutnya tetap membawanya.
+        prev = ctx["edits"].get(index, {})
+        name = prev.get("music_name")
+        if music_upload is not None:
+            for old in work.glob(f"music_{index:02d}.*"):
+                old.unlink(missing_ok=True)
+            shutil.copyfile(music_upload, work / f"music_{index:02d}{music_upload.suffix.lower()}")
+            name = music_name or music_upload.name
+        elif p.get("remove_music"):
+            for old in work.glob(f"music_{index:02d}.*"):
+                old.unlink(missing_ok=True)
+            name = None
+        mfile = _music_file(ctx, index)
+        if mfile is None:
+            name = None
+
         final = out_dir / c["file"]
         tmp = out_dir / f".edit_{c['file']}"
-        pipeline.render_one(ctx["source"], c, words, work, index,
-                            tmp if music_path else final, subtitle_style, ctx["hook"],
+        pipeline.render_one(ctx["source"], eff, words if captions else None, work, index,
+                            tmp if mfile else final, p.get("subtitle_style") or {}, hook,
                             ctx["watermark"])
-        if music_path:
+        if mfile:
             try:
-                render.mix_music(tmp, music_path, final, music_volume, voice_volume)
+                render.mix_music(tmp, mfile, final,
+                                 _clamp(float(p.get("music_volume", 0.25)), 0.0, 2.0),
+                                 _clamp(float(p.get("voice_volume", 1.0)), 0.0, 2.0),
+                                 max(0.0, float(p.get("music_offset", 0.0))),
+                                 _clamp(float(p.get("music_fade", 0.0)), 0.0, 10.0))
             finally:
                 tmp.unlink(missing_ok=True)
+        if words is not None and c.get("srt_file"):
+            subtitle.build_srt(words, dur, out_dir / c["srt_file"])
+
+        ctx["edits"][index] = {
+            "captions": captions, "subtitle_style": p.get("subtitle_style") or {},
+            "trim_start": ts, "trim_end": te, "hook_enabled": hook["enabled"],
+            "hook_duration": hook["duration"], "music_name": name,
+            "music_volume": p.get("music_volume", 0.25), "voice_volume": p.get("voice_volume", 1.0),
+            "music_fade": p.get("music_fade", 0.0), "music_offset": p.get("music_offset", 0.0),
+        }
         with _lock:
             clip = _jobs[job_id]["clips"][index - 1]
             base = clip["url"].split("?")[0]
             clip["url"] = f"{base}?v={int(time.time() * 1000)}"  # paksa browser muat ulang
+            clip["start"], clip["end"] = start, end
+            if words is not None:
+                clip["text"] = subtitle.plain_text(words)
             return dict(clip)
     except Exception as e:  # noqa: BLE001
         return {"error": str(e)[-500:]}
@@ -160,6 +282,7 @@ def edit_clip(job_id: str, index: int, subtitle_style: dict | None, captions: bo
 def _drop_ctx(job_id: str) -> Path | None:
     ctx = _ctx.pop(job_id, None)
     _edit_locks.pop(job_id, None)
+    _preview_locks.pop(job_id, None)
     return ctx["work_dir"] if ctx else None
 
 

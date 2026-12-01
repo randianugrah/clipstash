@@ -53,6 +53,9 @@ export interface SubtitleStyleParams {
   bold: boolean
   box: boolean
   boxColor: string
+  /** Posisi bebas (0..1 dari lebar/tinggi bingkai, titik tengah teks); null = pakai `position`. */
+  posX?: number | null
+  posY?: number | null
 }
 
 export interface SubtitlePreset {
@@ -156,9 +159,61 @@ export interface EditClipParams {
   captions: boolean
   subtitleStyle: SubtitleStyleParams
   music: File | null
+  removeMusic: boolean
   musicVolume: number
   voiceVolume: number
+  musicFade: number
+  musicOffset: number
+  trimStart: number
+  trimEnd: number
+  hookEnabled: boolean
+  hookDuration: number
 }
+
+export interface CaptionLine {
+  start: number
+  end: number
+  text: string
+}
+
+export interface EditState {
+  state: {
+    captions: boolean
+    subtitle_style: {
+      font: string
+      size: number
+      color: string
+      outline_color: string
+      position: SubtitlePosition
+      bold: boolean
+      box: boolean
+      box_color: string
+      pos_x: number | null
+      pos_y: number | null
+    }
+    trim_start: number
+    trim_end: number
+    hook_enabled: boolean
+    hook_duration: number
+    music_name: string | null
+    music_volume: number
+    voice_volume: number
+    music_fade: number
+    music_offset: number
+  }
+  editable: boolean
+  orig_duration: number
+  lines: CaptionLine[]
+  has_music: boolean
+}
+
+export async function getEditState(jobId: string, index: number): Promise<EditState | { error: string }> {
+  const r = await fetch(`/api/jobs/${jobId}/clips/${index}/edit-state`)
+  return r.json()
+}
+
+export const clipPreviewUrl = (jobId: string, index: number) => `/api/jobs/${jobId}/clips/${index}/preview`
+export const clipMusicUrl = (jobId: string, index: number) => `/api/jobs/${jobId}/clips/${index}/music`
 
 export async function editClip(
   jobId: string,
@@ -176,9 +231,20 @@ export async function editClip(
   fd.append('subtitle_bold', String(s.bold))
   fd.append('subtitle_box', String(s.box))
   fd.append('subtitle_box_color', s.boxColor)
+  if (s.posX != null && s.posY != null) {
+    fd.append('subtitle_x', String(s.posX))
+    fd.append('subtitle_y', String(s.posY))
+  }
+  fd.append('trim_start', String(p.trimStart))
+  fd.append('trim_end', String(p.trimEnd))
+  fd.append('hook_enabled', String(p.hookEnabled))
+  fd.append('hook_duration', String(p.hookDuration))
   if (p.music) fd.append('music', p.music)
+  fd.append('remove_music', String(p.removeMusic))
   fd.append('music_volume', String(p.musicVolume))
   fd.append('voice_volume', String(p.voiceVolume))
+  fd.append('music_fade', String(p.musicFade))
+  fd.append('music_offset', String(p.musicOffset))
   const r = await fetch(`/api/jobs/${jobId}/clips/${index}/edit`, { method: 'POST', body: fd })
   return r.json()
 }

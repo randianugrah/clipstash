@@ -4,12 +4,42 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 from .config import FFMPEG, FFPROBE
 
 OUT_W, OUT_H = 1080, 1920
 MARGIN = 24
+
+
+RENDER_TIMEOUT = 900  # detik; render yang lebih lama dianggap macet
+
+
+class RenderCancelled(Exception):
+    """Render dihentikan lewat cancel_event (pipeline mengubahnya jadi JobCancelled)."""
+
+
+def run_ffmpeg(cmd: list[str], cancel_event: threading.Event | None = None,
+               timeout: float = RENDER_TIMEOUT) -> subprocess.CompletedProcess:
+    """Jalankan ffmpeg sambil memantau cancel_event dan batas waktu; proses di-kill kalau
+    dibatalkan / melewati timeout, supaya tidak ada ffmpeg yang tertinggal berjalan."""
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    out: list[str] = []
+    # communicate() di thread terpisah agar pipe stderr tidak penuh & memblokir ffmpeg.
+    t = threading.Thread(target=lambda: out.extend(p.communicate()), daemon=True)
+    t.start()
+    deadline = time.monotonic() + timeout
+    while t.is_alive():
+        t.join(0.25)
+        if cancel_event is not None and cancel_event.is_set():
+            p.kill(); t.join(5)
+            raise RenderCancelled("Dibatalkan pengguna")
+        if time.monotonic() > deadline:
+            p.kill(); t.join(5)
+            raise RuntimeError(f"ffmpeg melebihi batas waktu {int(timeout)} detik dan dihentikan")
+    return subprocess.CompletedProcess(cmd, p.returncode, out[0] if out else "", out[1] if len(out) > 1 else "")
 
 # Posisi watermark: (x, y) buat drawtext (pakai tw/th = ukuran teks, w/h = ukuran frame)
 # dan buat overlay gambar (pakai overlay_w/overlay_h, main_w/main_h) secara terpisah di bawah.
@@ -54,7 +84,8 @@ def _center_crop_box(src_w: int, src_h: int) -> tuple[int, int, int, int]:
 
 
 def render_clip(source: Path, start: float, end: float, ass_path: Path | None,
-                 out_path: Path, watermark: dict | None = None) -> None:
+                 out_path: Path, watermark: dict | None = None,
+                 cancel_event: threading.Event | None = None) -> None:
     """watermark: {"type": "text"|"image", "text"?, "color"?, "image_path"?,
     "position": "top-left"|"top-right"|"bottom-left"|"bottom-right"|"center",
     "opacity": 0..1, "scale": 0..1 (lebar relatif thd OUT_W, khusus image)} atau None."""
@@ -99,7 +130,7 @@ def render_clip(source: Path, start: float, end: float, ass_path: Path | None,
 
     cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac", "-b:a", "128k",
             str(out_path)]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = run_ffmpeg(cmd, cancel_event)
     if r.returncode != 0:
         raise RuntimeError(f"ffmpeg render gagal: {r.stderr[-2000:]}")
 
@@ -107,7 +138,8 @@ def render_clip(source: Path, start: float, end: float, ass_path: Path | None,
 def render_clip_hook(source: Path, clip_start: float, clip_end: float,
                       hook_start: float, hook_end: float,
                       hook_ass: Path | None, main_ass: Path | None,
-                      out_path: Path, watermark: dict | None = None) -> None:
+                      out_path: Path, watermark: dict | None = None,
+                      cancel_event: threading.Event | None = None) -> None:
     """Render klip dengan momen puncak (hook_start..hook_end) diulang di 5 detik pertama,
     lalu disambung ke klip utuh (clip_start..clip_end) secara normal. hook_ass/main_ass:
     file caption masing-masing segmen (boleh None kalau caption dimatikan)."""
@@ -164,20 +196,55 @@ def render_clip_hook(source: Path, clip_start: float, clip_end: float,
         "-c:a", "aac", "-b:a", "128k",
         str(out_path),
     ]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = run_ffmpeg(cmd, cancel_event)
     if r.returncode != 0:
         raise RuntimeError(f"ffmpeg render hook gagal: {r.stderr[-2000:]}")
 
 
+def probe_duration(path: Path) -> float:
+    out = subprocess.run(
+        [FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "json", str(path)],
+        capture_output=True, text=True, check=True,
+    )
+    return float(json.loads(out.stdout)["format"]["duration"])
+
+
+def render_preview(source: Path, start: float, end: float, out_path: Path,
+                   cancel_event: threading.Event | None = None) -> None:
+    """Versi ringan (540x960, tanpa caption/watermark/musik) untuk pratinjau di editor."""
+    sw, sh = probe_dimensions(source)
+    cw, ch, cx, cy = _center_crop_box(sw, sh)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_name(f".tmp_{out_path.name}")
+    cmd = [FFMPEG, "-y", "-ss", str(start), "-i", str(source), "-t", str(end - start),
+           "-vf", f"crop={cw}:{ch}:{cx}:{cy},scale=540:960",
+           "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
+           "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", str(tmp)]
+    r = run_ffmpeg(cmd, cancel_event)
+    if r.returncode != 0:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"ffmpeg pratinjau gagal: {r.stderr[-2000:]}")
+    tmp.replace(out_path)
+
+
 def mix_music(video_in: Path, music: Path, out_path: Path, music_volume: float = 0.25,
-              voice_volume: float = 1.0) -> None:
+              voice_volume: float = 1.0, offset: float = 0.0, fade: float = 0.0,
+              cancel_event: threading.Event | None = None) -> None:
     """Campur musik latar ke audio klip. Video disalin tanpa re-encode (cepat); musik di-loop
-    kalau lebih pendek dari klip dan dipotong di akhir klip."""
-    fc = (f"[0:a]volume={voice_volume}[a0];[1:a]volume={music_volume}[a1];"
+    kalau lebih pendek dari klip, bisa dimulai dari `offset` detik, dengan fade in/out `fade` detik,
+    dan dipotong di akhir klip."""
+    dur = probe_duration(video_in)
+    chain = f"volume={music_volume}"
+    if fade > 0:
+        f = min(fade, dur / 2)
+        chain += f",afade=t=in:st=0:d={f:.2f},afade=t=out:st={dur - f:.2f}:d={f:.2f}"
+    fc = (f"[0:a]volume={voice_volume}[a0];[1:a]{chain}[a1];"
           "[a0][a1]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]")
-    cmd = [FFMPEG, "-y", "-i", str(video_in), "-stream_loop", "-1", "-i", str(music),
-           "-filter_complex", fc, "-map", "0:v", "-map", "[aout]",
-           "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-shortest", str(out_path)]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    cmd = [FFMPEG, "-y", "-i", str(video_in), "-stream_loop", "-1"]
+    if offset > 0:
+        cmd += ["-ss", str(offset)]
+    cmd += ["-i", str(music), "-filter_complex", fc, "-map", "0:v", "-map", "[aout]",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-t", f"{dur:.3f}", str(out_path)]
+    r = run_ffmpeg(cmd, cancel_event)
     if r.returncode != 0:
         raise RuntimeError(f"ffmpeg mix musik gagal: {r.stderr[-2000:]}")

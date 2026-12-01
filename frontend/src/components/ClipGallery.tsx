@@ -1,7 +1,6 @@
 import { Check, Copy, Download, FileText, FolderDown, Pencil } from 'lucide-react'
 import { useState } from 'react'
 import type { ClipResult } from '../lib/api'
-import { ClipEditor } from './ClipEditor'
 
 function fmtTime(s: number) {
   const m = Math.floor(s / 60)
@@ -44,11 +43,7 @@ function CopyTextButton({ text }: { text: string }) {
   )
 }
 
-export function ClipGallery({ jobId, clips: initial }: { jobId: string; clips: ClipResult[] }) {
-  // Klip yang sudah diedit menimpa data dari polling (URL baru + ?v= agar video dimuat ulang).
-  const [edited, setEdited] = useState<Record<number, ClipResult>>({})
-  const [editing, setEditing] = useState<number | null>(null)
-  const clips = initial.map((c) => edited[c.index] ?? c)
+export function ClipGallery({ clips, onEdit }: { clips: ClipResult[]; onEdit: (index: number) => void }) {
   if (clips.length === 0) return null
   return (
     <section className="flex flex-col gap-4">
@@ -82,7 +77,7 @@ export function ClipGallery({ jobId, clips: initial }: { jobId: string; clips: C
             </div>
             <div className="flex gap-2 px-1 pb-1">
               <button
-                onClick={() => setEditing(c.index)}
+                onClick={() => onEdit(c.index)}
                 className="flex h-10 flex-1 items-center justify-center gap-1.5 rounded-lg bg-raised text-[13px] font-semibold hover:text-accent-ink"
               >
                 <Pencil size={14} /> Edit
@@ -112,14 +107,6 @@ export function ClipGallery({ jobId, clips: initial }: { jobId: string; clips: C
           </article>
         ))}
       </div>
-      {editing !== null && (
-        <ClipEditor
-          jobId={jobId}
-          clip={clips.find((c) => c.index === editing)!}
-          onClose={() => setEditing(null)}
-          onSaved={(c) => setEdited((m) => ({ ...m, [c.index]: c }))}
-        />
-      )}
     </section>
   )
 }

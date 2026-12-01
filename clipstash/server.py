@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, Form, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import jobs, subtitle
@@ -115,6 +115,31 @@ async def job_status(job_id: str):
     return job
 
 
+@app.get("/api/jobs/{job_id}/clips/{index}/edit-state")
+def edit_state(job_id: str, index: int):
+    res = jobs.edit_state(job_id, index)
+    return JSONResponse(res, status_code=400) if "error" in res else res
+
+
+@app.get("/api/jobs/{job_id}/clips/{index}/preview")
+def clip_preview(job_id: str, index: int):
+    try:
+        path = jobs.preview_path(job_id, index)
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse({"error": str(e)[-300:]}, status_code=500)
+    if path is None:
+        return JSONResponse({"error": "Klip tidak ditemukan."}, status_code=404)
+    return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/jobs/{job_id}/clips/{index}/music")
+def clip_music(job_id: str, index: int):
+    path = jobs.music_path(job_id, index)
+    if path is None:
+        return JSONResponse({"error": "Tidak ada musik."}, status_code=404)
+    return FileResponse(path, headers={"Cache-Control": "no-store"})
+
+
 @app.post("/api/jobs/{job_id}/clips/{index}/edit")
 def edit_clip(
     job_id: str,
@@ -128,12 +153,22 @@ def edit_clip(
     subtitle_bold: bool = Form(True),
     subtitle_box: bool = Form(False),
     subtitle_box_color: str = Form("#000000"),
+    subtitle_x: Optional[float] = Form(None),
+    subtitle_y: Optional[float] = Form(None),
+    trim_start: float = Form(0.0),
+    trim_end: float = Form(0.0),
+    hook_enabled: bool = Form(False),
+    hook_duration: float = Form(5.0),
     music: Optional[UploadFile] = None,
+    remove_music: bool = Form(False),
     music_volume: float = Form(0.25),
     voice_volume: float = Form(1.0),
+    music_fade: float = Form(0.0),
+    music_offset: float = Form(0.0),
 ):
     # Sync def -> dijalankan di threadpool, jadi render ffmpeg tidak memblokir server.
     music_path = None
+    music_name = None
     if music is not None and music.filename:
         ext = Path(music.filename).suffix.lower()
         if ext not in AUDIO_EXTS:
@@ -141,15 +176,22 @@ def edit_clip(
         m_dir = WORK_ROOT / "music" / uuid.uuid4().hex[:8]
         m_dir.mkdir(parents=True, exist_ok=True)
         music_path = m_dir / f"musik{ext}"
+        music_name = Path(music.filename).name
         with open(music_path, "wb") as f:
             shutil.copyfileobj(music.file, f)
     style = {
         "font": subtitle_font, "size": subtitle_size, "color": subtitle_color,
         "outline_color": subtitle_outline_color, "position": subtitle_position,
         "bold": subtitle_bold, "box": subtitle_box, "box_color": subtitle_box_color,
+        "pos_x": subtitle_x, "pos_y": subtitle_y,
     }
-    res = jobs.edit_clip(job_id, index, style, captions, music_path,
-                         max(0.0, min(music_volume, 2.0)), max(0.0, min(voice_volume, 2.0)))
+    params = {
+        "captions": captions, "subtitle_style": style, "trim_start": trim_start,
+        "trim_end": trim_end, "hook_enabled": hook_enabled, "hook_duration": hook_duration,
+        "remove_music": remove_music, "music_volume": music_volume, "voice_volume": voice_volume,
+        "music_fade": music_fade, "music_offset": music_offset,
+    }
+    res = jobs.edit_clip(job_id, index, params, music_path, music_name)
     if music_path:
         shutil.rmtree(music_path.parent, ignore_errors=True)
     if "error" in res:

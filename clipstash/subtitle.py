@@ -20,6 +20,9 @@ DEFAULT_STYLE = {
     "bold": True,
     "box": False,
     "box_color": "#000000",
+    # Posisi bebas (pecahan 0..1 dari lebar/tinggi bingkai, titik tengah teks). None = pakai `position`.
+    "pos_x": None,
+    "pos_y": None,
 }
 
 FONT_CHOICES = [
@@ -140,12 +143,28 @@ def _fmt_srt_ts(t: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
+def group_lines(words: list[dict], clip_dur: float) -> list[dict]:
+    """Versi publik untuk pratinjau editor: [{start, end, text}]."""
+    return [{"start": a, "end": b, "text": t} for a, b, t in _group_lines(words, clip_dur)]
+
+
+def _pos_tag(style: dict | None) -> str:
+    s = style or {}
+    x, y = s.get("pos_x"), s.get("pos_y")
+    if x is None or y is None:
+        return ""
+    x = round(min(max(float(x), 0.0), 1.0) * 1080)
+    y = round(min(max(float(y), 0.0), 1.0) * 1920)
+    return f"{{\\an5\\pos({x},{y})}}"
+
+
 def build_ass(words: list[dict], clip_dur: float, out_path: Path, style: dict | None = None) -> Path:
     lines = _group_lines(words, clip_dur)
+    tag = _pos_tag(style)
     body = []
     for start, end, text in lines:
         text = text.replace("{", "(").replace("}", ")")
-        body.append(f"Dialogue: 0,{_fmt_ass_ts(start)},{_fmt_ass_ts(end)},Cap,,0,0,0,,{text}")
+        body.append(f"Dialogue: 0,{_fmt_ass_ts(start)},{_fmt_ass_ts(end)},Cap,,0,0,0,,{tag}{text}")
     out_path.write_text(_build_header(style or {}) + "\n".join(body) + "\n", encoding="utf-8")
     return out_path
 
