@@ -1,0 +1,69 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* Token warna mengikuti desain Klipr: dasar gelap + aksen lime. Mode terang tetap didukung. */
+:root {
+  --bg: #f6f6f7;
+  --panel: #ffffff;
+  --surface: #ffffff;
+  --raised: #f0f0f3;
+  --line: #e4e4e9;
+  --line-strong: #d4d4dc;
+  --fg: #0a0a0c;
+  --muted: #5b5b66;
+  --accent-ink: #4d7c0f;
+}
+.dark {
+  --bg: #0a0a0c;
+  --panel: #111114;
+  --surface: #131317;
+  --raised: #1c1c22;
+  --line: #22222a;
+  --line-strong: #33333d;
+  --fg: #f4f4f5;
+  --muted: #a1a1aa;
+  --accent-ink: #c8ff3d;
+}
+
+@theme {
+  --font-sans: Inter, system-ui, sans-serif;
+  --font-display: "Space Grotesk", Inter, sans-serif;
+  --color-bg: var(--bg);
+  --color-panel: var(--panel);
+  --color-surface: var(--surface);
+  --color-raised: var(--raised);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-fg: var(--fg);
+  --color-muted: var(--muted);
+  --color-accent: #c8ff3d;
+  --color-accent-hover: #e2ff8f;
+  --color-accent-ink: var(--accent-ink);
+  --color-ink: #0a0a0c;
+}
+
+html, body, #root {
+  height: 100%;
+}
+
+body {
+  @apply bg-bg font-sans text-fg antialiased;
+}
+
+input::placeholder {
+  color: #71717a;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-thumb {
+  @apply rounded-full bg-line-strong;
+}
+
+/* Label kecil uppercase dipakai di seluruh form */
+@utility eyebrow {
+  @apply text-xs font-semibold tracking-wider text-muted uppercase;
+}
